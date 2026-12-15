@@ -15,15 +15,18 @@
 namespace fs = std::filesystem;
 namespace {
 fs::path exeDir, settingsFile;
-HWND folderEdit{}, modeBox{}, sizeBox{}, effectBox{}, rememberBox{};
-HFONT font{};
+HWND folderEdit{}, modeBox{}, sizeBox{}, effectBox{}, rememberBox{}, afBox{}, asyncBox{};
+HFONT font{}, fontTitle{}, fontSection{}, fontSmall{}, fontPlay{};
+HICON appIcon{};
 int dpi = 96;
 const wchar_t* sizes[] = {L"1280 x 720 (1x)", L"1600 x 900 (2x SS)", L"1920 x 1080 (2x SS)", L"2560 x 1440 (2x)", L"3840 x 2160 (3x)"};
 const int widths[] = {1280,1600,1920,2560,3840}, heights[] = {720,900,1080,1440,2160};
 // Xenos internal resolution scale applied alongside the window size.
 const int scales[] = {1,2,2,2,3};
 const wchar_t* effects[] = {L"none", L"fxaa", L"fxaa_extreme"};
-struct Settings { std::wstring folder; int mode = 0, size = 0, effect = 0; bool show = true; } settings;
+struct Settings { std::wstring folder; int mode = 0, size = 0, effect = 0; bool show = true;
+  int aniso = 2;               // índice del selector de filtrado anisotrópico
+  bool asyncShaders = true; } settings;
 
 // User-facing text. The language follows the Windows UI language (Spanish or
 // English) and can be forced with --lang=es / --lang=en.
@@ -56,6 +59,12 @@ struct Strings {
   const wchar_t* errNoIso;
   const wchar_t* errNoSpace;
   const wchar_t* extracting;
+  const wchar_t* sectionGame;
+  const wchar_t* sectionDisplay;
+  const wchar_t* sectionGfx;
+  const wchar_t* afLabel;
+  const wchar_t* afOptions[5];
+  const wchar_t* asyncShadersLabel;
 };
 const Strings kSpanish{
   L"Bakugan: Defenders of the Core — Configuración",
@@ -86,6 +95,12 @@ const Strings kSpanish{
   L"El archivo seleccionado no parece una imagen válida de Xbox 360 (XDVDFS).",
   L"No hay espacio libre suficiente en el disco para extraer la imagen ISO.",
   L"Extrayendo…",
+  L"Juego",
+  L"Pantalla",
+  L"Mejoras gráficas",
+  L"Filtrado anisotrópico",
+  {L"Predeterminado", L"2x", L"4x", L"8x", L"16x"},
+  L"Compilar shaders en segundo plano (menos tirones)",
 };
 const Strings kEnglish{
   L"Bakugan: Defenders of the Core — Settings",
@@ -116,6 +131,12 @@ const Strings kEnglish{
   L"The selected file does not look like a valid Xbox 360 disc image (XDVDFS).",
   L"Not enough free disk space to extract the ISO image.",
   L"Extracting…",
+  L"Game",
+  L"Display",
+  L"Graphics enhancements",
+  L"Anisotropic filtering",
+  {L"Default", L"2x", L"4x", L"8x", L"16x"},
+  L"Compile shaders in background (less stutter)",
 };
 const Strings* ui = &kEnglish;
 void SelectLanguage(const std::wstring& forced) {
@@ -144,6 +165,9 @@ void LoadSettings() {
   settings.size = size >= 0 && size < 5 ? size : 0;
   int effect = GetPrivateProfileIntW(L"Launcher", L"PostEffect", 0, settingsFile.c_str());
   settings.effect = effect >= 0 && effect < 3 ? effect : 0;
+  int aniso = GetPrivateProfileIntW(L"Launcher", L"Aniso", 2, settingsFile.c_str());
+  settings.aniso = aniso >= 0 && aniso < 5 ? aniso : 2;
+  settings.asyncShaders = GetPrivateProfileIntW(L"Launcher", L"AsyncShaders", 1, settingsFile.c_str()) != 0;
   settings.show = GetPrivateProfileIntW(L"Launcher", L"Show", 1, settingsFile.c_str()) != 0;
 }
 void SaveSettings() {
@@ -152,6 +176,8 @@ void SaveSettings() {
       L"\r\nFullscreen=" + std::to_wstring(settings.mode) +
       L"\r\nWindowSize=" + std::to_wstring(settings.size) +
       L"\r\nPostEffect=" + std::to_wstring(settings.effect) +
+      L"\r\nAniso=" + std::to_wstring(settings.aniso) +
+      L"\r\nAsyncShaders=" + (settings.asyncShaders ? L"1" : L"0") +
       L"\r\nShow=" + (settings.show ? L"1" : L"0") + L"\r\n";
   std::ofstream output(settingsFile, std::ios::binary | std::ios::trunc);
   const unsigned char bom[] = {0xff, 0xfe};
@@ -439,6 +465,11 @@ std::wstring Quote(const std::wstring& value) {
 }
 bool Launch(HWND window) {
   try {
+    // Anisotropic filtering: index 0 leaves the plugin default untouched.
+    static const int kAnisoOverride[] = {0, 2, 3, 4, 5};
+    std::wstring anisoFlag;
+    if (settings.aniso > 0)
+      anisoFlag = L" --anisotropic_override=" + std::to_wstring(kAnisoOverride[settings.aniso]);
     fs::path gameRoot = settings.folder;
     if (IsIsoPath(gameRoot)) {
       auto problem = ValidateIsoImage(gameRoot);
@@ -471,7 +502,9 @@ bool Launch(HWND window) {
         L" --resolution_scale=" + std::to_wstring(scales[settings.size]) +
         L" --draw_resolution_scale_x=" + std::to_wstring(scales[settings.size]) +
         L" --draw_resolution_scale_y=" + std::to_wstring(scales[settings.size]) +
-        L" --swap_post_effect=" + effects[settings.effect] + L" --log_level=info";
+        L" --swap_post_effect=" + effects[settings.effect] +
+        L" --async_shader_compilation=" + (settings.asyncShaders ? L"1" : L"0") +
+        anisoFlag + L" --log_level=info";
     STARTUPINFOW startup{sizeof(startup)}; PROCESS_INFORMATION process{};
     if (!CreateProcessW(game.c_str(), command.data(), nullptr, nullptr, FALSE, 0, nullptr,
                         exeDir.c_str(), &startup, &process)) {
@@ -522,38 +555,151 @@ HWND Control(HWND parent, const wchar_t* type, const wchar_t* text, DWORD style,
 }
 LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wparam, LPARAM lparam) {
   switch (message) {
-  case WM_CTLCOLORSTATIC:
-    SetBkMode(reinterpret_cast<HDC>(wparam), TRANSPARENT);
-    return reinterpret_cast<LRESULT>(GetSysColorBrush(COLOR_WINDOW));
+  case WM_ERASEBKGND:
+    return 1;  // el fondo se pinta en WM_PAINT (sin parpadeo)
+  case WM_PAINT: {
+    PAINTSTRUCT paint;
+    HDC dc = BeginPaint(window, &paint);
+    RECT rect;
+    GetClientRect(window, &rect);
+    const COLORREF kBackground = RGB(16, 19, 24), kText = RGB(226, 226, 232),
+                  kAccent = RGB(255, 122, 47), kSection = RGB(255, 138, 60),
+                  kMuted = RGB(122, 128, 140);
+    HBRUSH background = CreateSolidBrush(kBackground);
+    FillRect(dc, &rect, background);
+    DeleteObject(background);
+    SetBkMode(dc, TRANSPARENT);
+    HFONT selected = nullptr;
+    // Cabecera: icono + título + subtítulo
+    if (appIcon)
+      DrawIconEx(dc, Scale(24), Scale(16), appIcon, Scale(52), Scale(52), 0, nullptr, DI_NORMAL);
+    selected = static_cast<HFONT>(SelectObject(dc, fontTitle));
+    SetTextColor(dc, RGB(245, 245, 248));
+    RECT titleRect{Scale(92), Scale(14), rect.right, Scale(52)};
+    DrawTextW(dc, L"Bakugan: Defenders of the Core", -1, &titleRect, DT_SINGLELINE | DT_LEFT | DT_VCENTER);
+    SelectObject(dc, fontSmall);
+    SetTextColor(dc, kAccent);
+    RECT subtitleRect{Scale(94), Scale(54), rect.right, Scale(80)};
+    DrawTextW(dc, ui->subtitle, -1, &subtitleRect, DT_SINGLELINE | DT_LEFT | DT_VCENTER);
+    // Línea de acento degradada (rojo Bakugan → naranja) bajo la cabecera
+    {
+      const int slices = 64;
+      int y = Scale(88), height = Scale(3), width = rect.right;
+      for (int i = 0; i < slices; ++i) {
+        float t = i / float(slices - 1);
+        HBRUSH slice = CreateSolidBrush(RGB(226 + int((255 - 226) * t),
+                                              54 + int((122 - 54) * t),
+                                              54 + int((47 - 54) * t)));
+        RECT piece{width * i / slices, y, width * (i + 1) / slices, y + height};
+        FillRect(dc, &piece, slice);
+        DeleteObject(slice);
+      }
+    }
+    // Etiquetas de sección
+    selected = static_cast<HFONT>(SelectObject(dc, fontSection));
+    SetTextColor(dc, kSection);
+    const struct { const wchar_t* text; int y; } sections[] = {
+        {ui->sectionGame, 100}, {ui->sectionDisplay, 192}, {ui->sectionGfx, 306}};
+    for (const auto& section : sections) {
+      RECT labelRect{Scale(24), Scale(section.y), rect.right, Scale(section.y + 20)};
+      DrawTextW(dc, section.text, -1, &labelRect, DT_SINGLELINE | DT_LEFT | DT_VCENTER);
+    }
+    // Pie con la versión
+    SelectObject(dc, fontSmall);
+    SetTextColor(dc, kMuted);
+    RECT footRect{Scale(24), rect.bottom - Scale(26), rect.right, rect.bottom};
+    DrawTextW(dc, kVersion, -1, &footRect, DT_SINGLELINE | DT_LEFT | DT_VCENTER);
+    SelectObject(dc, selected);
+    EndPaint(window, &paint);
+    return 0;
+  }
+  case WM_CTLCOLORSTATIC: {
+    // Etiquetas y parte de texto de los combobox: texto claro sobre el fondo pintado.
+    HDC dc = reinterpret_cast<HDC>(wparam);
+    SetBkMode(dc, TRANSPARENT);
+    SetTextColor(dc, RGB(226, 226, 232));
+    return reinterpret_cast<LRESULT>(GetStockObject(NULL_BRUSH));
+  }
+  case WM_CTLCOLORBTN: {
+    // Casillas (controles clásicos): texto claro sobre fondo oscuro.
+    HDC dc = reinterpret_cast<HDC>(wparam);
+    SetBkMode(dc, TRANSPARENT);
+    SetTextColor(dc, RGB(226, 226, 232));
+    static HBRUSH dark = CreateSolidBrush(RGB(16, 19, 24));
+    return reinterpret_cast<LRESULT>(dark);
+  }
+  case WM_CTLCOLOREDIT: {
+    HDC dc = reinterpret_cast<HDC>(wparam);
+    SetTextColor(dc, RGB(20, 20, 24));
+    SetBkColor(dc, RGB(250, 250, 252));
+    static HBRUSH light = CreateSolidBrush(RGB(250, 250, 252));
+    return reinterpret_cast<LRESULT>(light);
+  }
+  case WM_CTLCOLORLISTBOX: {
+    HDC dc = reinterpret_cast<HDC>(wparam);
+    SetTextColor(dc, RGB(20, 20, 24));
+    SetBkColor(dc, RGB(250, 250, 252));
+    static HBRUSH light = CreateSolidBrush(RGB(250, 250, 252));
+    return reinterpret_cast<LRESULT>(light);
+  }
+  case WM_DRAWITEM: {
+    // Botón «Jugar» con acento Bakugan.
+    const auto* item = reinterpret_cast<const DRAWITEMSTRUCT*>(lparam);
+    if (item->CtlID != IDOK) break;
+    HDC dc = item->hDC;
+    RECT rect = item->rcItem;
+    bool pressed = (item->itemState & ODS_SELECTED) != 0;
+    HBRUSH fill = CreateSolidBrush(pressed ? RGB(176, 30, 30) : RGB(226, 54, 54));
+    HBRUSH edge = CreateSolidBrush(RGB(255, 122, 47));
+    HRGN region = CreateRoundRectRgn(rect.left, rect.top, rect.right + 1, rect.bottom + 1, Scale(10), Scale(10));
+    FillRgn(dc, region, fill);
+    FrameRgn(dc, region, edge, 2, 2);
+    SetBkMode(dc, TRANSPARENT);
+    HFONT previous = static_cast<HFONT>(SelectObject(dc, fontPlay));
+    SetTextColor(dc, RGB(255, 255, 255));
+    DrawTextW(dc, ui->play, -1, &rect, DT_SINGLELINE | DT_CENTER | DT_VCENTER);
+    SelectObject(dc, previous);
+    DeleteObject(region);
+    DeleteObject(fill);
+    DeleteObject(edge);
+    return TRUE;
+  }
   case WM_CREATE: {
-    Control(window,L"STATIC",L"Bakugan: Defenders of the Core",0,24,20,600,28);
-    Control(window,L"STATIC",ui->subtitle,0,24,54,600,24);
-    Control(window,L"STATIC",ui->folderLabel,0,24,90,600,24);
-    folderEdit = Control(window,L"EDIT",settings.folder.c_str(),WS_BORDER|WS_TABSTOP|ES_AUTOHSCROLL,24,116,470,28);
-    Control(window,L"BUTTON",ui->browse,WS_TABSTOP,508,115,116,30,101);
-    Control(window,L"STATIC",ui->displayLabel,0,24,164,250,24);
-    modeBox = Control(window,L"COMBOBOX",L"",WS_TABSTOP|CBS_DROPDOWNLIST,24,190,275,140,102);
+    // Juego
+    Control(window,L"STATIC",ui->folderLabel,0,24,124,600,22);
+    folderEdit = Control(window,L"EDIT",settings.folder.c_str(),WS_BORDER|WS_TABSTOP|ES_AUTOHSCROLL,24,146,532,30);
+    Control(window,L"BUTTON",ui->browse,WS_TABSTOP,566,145,90,32,101);
+    // Pantalla
+    Control(window,L"STATIC",ui->displayLabel,0,24,214,300,22);
+    modeBox = Control(window,L"COMBOBOX",L"",WS_TABSTOP|CBS_DROPDOWNLIST,24,236,310,160,102);
     SendMessageW(modeBox,CB_ADDSTRING,0,reinterpret_cast<LPARAM>(ui->windowed));
     SendMessageW(modeBox,CB_ADDSTRING,0,reinterpret_cast<LPARAM>(ui->fullscreen));
     SendMessageW(modeBox,CB_SETCURSEL,settings.mode,0);
-    Control(window,L"STATIC",ui->sizeLabel,0,325,164,280,24);
-    sizeBox = Control(window,L"COMBOBOX",L"",WS_TABSTOP|CBS_DROPDOWNLIST,325,190,299,180);
+    // El selector de tamaño también aplica en pantalla completa: elige la
+    // resolución interna Xenos independientemente del modo.
+    Control(window,L"STATIC",ui->sizeLabel,0,344,214,300,22);
+    sizeBox = Control(window,L"COMBOBOX",L"",WS_TABSTOP|CBS_DROPDOWNLIST,344,236,312,180,103);
     for (const auto* size : sizes) SendMessageW(sizeBox,CB_ADDSTRING,0,reinterpret_cast<LPARAM>(size));
-    // The size selector also applies in fullscreen: it picks the Xenos
-    // internal resolution scale regardless of display mode.
     SendMessageW(sizeBox,CB_SETCURSEL,settings.size,0);
-    Control(window,L"STATIC",ui->sizeNote,0,24,230,600,24);
-    Control(window,L"STATIC",ui->effectLabel,0,24,263,600,24);
-    effectBox = Control(window,L"COMBOBOX",L"",WS_TABSTOP|CBS_DROPDOWNLIST,24,290,600,140);
+    Control(window,L"STATIC",ui->sizeNote,0,24,272,632,22);
+    // Mejoras gráficas
+    Control(window,L"STATIC",ui->effectLabel,0,24,330,300,22);
+    effectBox = Control(window,L"COMBOBOX",L"",WS_TABSTOP|CBS_DROPDOWNLIST,24,352,310,140,104);
     for (const auto* effect : {ui->effectOff, L"FXAA", L"FXAA Extreme"})
       SendMessageW(effectBox,CB_ADDSTRING,0,reinterpret_cast<LPARAM>(effect));
     SendMessageW(effectBox,CB_SETCURSEL,settings.effect,0);
-    Control(window,L"STATIC",ui->effectNote,0,24,330,600,24);
-    rememberBox = Control(window,L"BUTTON",ui->showAtStartup,WS_TABSTOP|BS_AUTOCHECKBOX,24,370,580,26);
+    Control(window,L"STATIC",ui->afLabel,0,344,330,300,22);
+    afBox = Control(window,L"COMBOBOX",L"",WS_TABSTOP|CBS_DROPDOWNLIST,344,352,312,160,106);
+    for (const auto* option : ui->afOptions)
+      SendMessageW(afBox,CB_ADDSTRING,0,reinterpret_cast<LPARAM>(option));
+    SendMessageW(afBox,CB_SETCURSEL,settings.aniso,0);
+    Control(window,L"STATIC",ui->effectNote,0,24,386,632,22);
+    asyncBox = Control(window,L"BUTTON",ui->asyncShadersLabel,WS_TABSTOP|BS_AUTOCHECKBOX,24,414,600,24,108);
+    SendMessageW(asyncBox,BM_SETCHECK,settings.asyncShaders ? BST_CHECKED : BST_UNCHECKED,0);
+    rememberBox = Control(window,L"BUTTON",ui->showAtStartup,WS_TABSTOP|BS_AUTOCHECKBOX,24,446,600,24,105);
     SendMessageW(rememberBox,BM_SETCHECK,settings.show ? BST_CHECKED : BST_UNCHECKED,0);
-    Control(window,L"STATIC",ui->showAtStartupNote,0,24,403,600,24);
-    Control(window,L"BUTTON",ui->play,WS_TABSTOP|BS_DEFPUSHBUTTON,484,443,140,38,IDOK);
-    Control(window,L"STATIC",kVersion,0,24,455,330,24);
+    Control(window,L"STATIC",ui->showAtStartupNote,0,24,472,632,22);
+    Control(window,L"BUTTON",ui->play,WS_TABSTOP|BS_OWNERDRAW,24,502,632,52,IDOK);
     return 0;
   }
   case WM_COMMAND:
@@ -563,6 +709,8 @@ LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wparam, LPARAM lpa
       settings.mode=static_cast<int>(SendMessageW(modeBox,CB_GETCURSEL,0,0));
       settings.size=static_cast<int>(SendMessageW(sizeBox,CB_GETCURSEL,0,0));
       settings.effect=static_cast<int>(SendMessageW(effectBox,CB_GETCURSEL,0,0));
+      settings.aniso=static_cast<int>(SendMessageW(afBox,CB_GETCURSEL,0,0));
+      settings.asyncShaders=SendMessageW(asyncBox,BM_GETCHECK,0,0)==BST_CHECKED;
       settings.show=SendMessageW(rememberBox,BM_GETCHECK,0,0)==BST_CHECKED;
       if(Launch(window)) DestroyWindow(window);
     }
@@ -643,11 +791,16 @@ int WINAPI wWinMain(HINSTANCE instance,HINSTANCE,PWSTR,int show) {
     else {
       HDC screen=GetDC(nullptr); dpi=GetDeviceCaps(screen,LOGPIXELSX); ReleaseDC(nullptr,screen);
       font=CreateFontW(-Scale(16),0,0,0,FW_NORMAL,FALSE,FALSE,FALSE,DEFAULT_CHARSET,0,0,CLEARTYPE_QUALITY,0,L"Segoe UI");
+      fontTitle=CreateFontW(-Scale(30),0,0,0,FW_BOLD,FALSE,FALSE,FALSE,DEFAULT_CHARSET,0,0,CLEARTYPE_QUALITY,0,L"Segoe UI");
+      fontSection=CreateFontW(-Scale(15),0,0,0,FW_BOLD,FALSE,FALSE,FALSE,DEFAULT_CHARSET,0,0,CLEARTYPE_QUALITY,0,L"Segoe UI");
+      fontSmall=CreateFontW(-Scale(13),0,0,0,FW_NORMAL,FALSE,FALSE,FALSE,DEFAULT_CHARSET,0,0,CLEARTYPE_QUALITY,0,L"Segoe UI");
+      fontPlay=CreateFontW(-Scale(19),0,0,0,FW_BOLD,FALSE,FALSE,FALSE,DEFAULT_CHARSET,0,0,CLEARTYPE_QUALITY,0,L"Segoe UI");
+      appIcon=static_cast<HICON>(LoadImageW(instance,MAKEINTRESOURCEW(1),IMAGE_ICON,Scale(52),Scale(52),LR_DEFAULTCOLOR));
       WNDCLASSW type{}; type.lpfnWndProc=WindowProc; type.hInstance=instance;
       type.lpszClassName=L"BakuganDOTCLauncher"; type.hCursor=LoadCursorW(nullptr,IDC_ARROW);
       type.hIcon=LoadIconW(instance,MAKEINTRESOURCEW(1));
       type.hbrBackground=reinterpret_cast<HBRUSH>(COLOR_WINDOW+1); RegisterClassW(&type);
-      RECT area{0,0,Scale(650),Scale(505)}; DWORD style=WS_OVERLAPPED|WS_CAPTION|WS_SYSMENU|WS_MINIMIZEBOX;
+      RECT area{0,0,Scale(680),Scale(600)}; DWORD style=WS_OVERLAPPED|WS_CAPTION|WS_SYSMENU|WS_MINIMIZEBOX;
       AdjustWindowRect(&area,style,FALSE);
       HWND window=CreateWindowExW(0,type.lpszClassName,ui->windowTitle,style,CW_USEDEFAULT,CW_USEDEFAULT,
           area.right-area.left,area.bottom-area.top,nullptr,nullptr,instance,nullptr);
@@ -656,7 +809,9 @@ int WINAPI wWinMain(HINSTANCE instance,HINSTANCE,PWSTR,int show) {
       while(GetMessageW(&message,nullptr,0,0)>0) {
         if(!IsDialogMessageW(window,&message)) {TranslateMessage(&message);DispatchMessageW(&message);}
       }
-      DeleteObject(font);
+      DeleteObject(font); DeleteObject(fontTitle); DeleteObject(fontSection);
+      DeleteObject(fontSmall); DeleteObject(fontPlay);
+      if (appIcon) DestroyIcon(appIcon);
     }
   } catch(const std::exception&) { Error(nullptr,ui->errInit); result=1; }
   if(SUCCEEDED(com)) CoUninitialize(); return result;
