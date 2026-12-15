@@ -5,6 +5,8 @@
 #pragma once
 
 #include <rex/rex_app.h>
+#include <rex/cvar.h>
+#include <rex/logging/macros.h>
 #include <rex/ui/window.h>
 #ifdef _WIN32
 #include <windows.h>
@@ -38,6 +40,15 @@ class BakugandotcApp : public rex::ReXApp {
     }
 #endif
     discord::Start();
+    // Record the display configuration chosen in the launcher (including the
+    // Xenos scale passed on the command line) so user reports can be matched
+    // against the files under logs\.
+    REXLOG_INFO("Display window={}x{}, scale_x={}, scale_y={}, resolution_scale={}, post_effect={}",
+        window()->GetDesiredLogicalWidth(), window()->GetDesiredLogicalHeight(),
+        rex::cvar::GetFlagByName("draw_resolution_scale_x"),
+        rex::cvar::GetFlagByName("draw_resolution_scale_y"),
+        rex::cvar::GetFlagByName("resolution_scale"),
+        rex::cvar::GetFlagByName("swap_post_effect"));
   }
   // void OnCreateDialogs(rex::ui::ImGuiDrawer* drawer) override {}
   // std::unique_ptr<rex::ui::ImGuiDialog> CreateAchievementsOverlay() override;

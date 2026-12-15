@@ -18,8 +18,10 @@ fs::path exeDir, settingsFile;
 HWND folderEdit{}, modeBox{}, sizeBox{}, effectBox{}, rememberBox{};
 HFONT font{};
 int dpi = 96;
-const wchar_t* sizes[] = {L"1280 x 720", L"1600 x 900", L"1920 x 1080", L"2560 x 1440", L"3840 x 2160"};
+const wchar_t* sizes[] = {L"1280 x 720 (1x)", L"1600 x 900 (2x SS)", L"1920 x 1080 (2x SS)", L"2560 x 1440 (2x)", L"3840 x 2160 (3x)"};
 const int widths[] = {1280,1600,1920,2560,3840}, heights[] = {720,900,1080,1440,2160};
+// Xenos internal resolution scale applied alongside the window size.
+const int scales[] = {1,2,2,2,3};
 const wchar_t* effects[] = {L"none", L"fxaa", L"fxaa_extreme"};
 struct Settings { std::wstring folder; int mode = 0, size = 0, effect = 0; bool show = true; } settings;
 
@@ -61,8 +63,8 @@ const Strings kSpanish{
   L"Pantalla",
   L"Ventana",
   L"Pantalla completa (escritorio)",
-  L"Tamaño de ventana",
-  L"El tamaño de ventana no cambia la resolución interna del juego.",
+  L"Resolución",
+  L"Escala interna Xenos: 1x (720p), 2x (1440p) o 3x (4K).",
   L"Suavizado de bordes (experimental)",
   L"Desactivado",
   L"Puede suavizar también textos y detalles. Se aplica al abrir el juego.",
@@ -88,8 +90,8 @@ const Strings kEnglish{
   L"Display",
   L"Windowed",
   L"Fullscreen (desktop resolution)",
-  L"Window size",
-  L"Window size does not change the game's internal resolution.",
+  L"Resolution",
+  L"Xenos internal scale: 1x (720p), 2x (1440p), or 3x (4K).",
   L"Anti-aliasing (experimental)",
   L"Off",
   L"May also soften text and fine details. Applied when the game starts.",
@@ -204,6 +206,9 @@ bool Launch(HWND window) {
         L" --gpu_plugin=xenos --fullscreen=" + (settings.mode ? L"true" : L"false") +
         L" --window_width=" + std::to_wstring(widths[settings.size]) +
         L" --window_height=" + std::to_wstring(heights[settings.size]) +
+        L" --resolution_scale=" + std::to_wstring(scales[settings.size]) +
+        L" --draw_resolution_scale_x=" + std::to_wstring(scales[settings.size]) +
+        L" --draw_resolution_scale_y=" + std::to_wstring(scales[settings.size]) +
         L" --swap_post_effect=" + effects[settings.effect] + L" --log_level=info";
     STARTUPINFOW startup{sizeof(startup)}; PROCESS_INFORMATION process{};
     if (!CreateProcessW(game.c_str(), command.data(), nullptr, nullptr, FALSE, 0, nullptr,
@@ -260,7 +265,9 @@ LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wparam, LPARAM lpa
     Control(window,L"STATIC",ui->sizeLabel,0,325,164,280,24);
     sizeBox = Control(window,L"COMBOBOX",L"",WS_TABSTOP|CBS_DROPDOWNLIST,325,190,299,180);
     for (const auto* size : sizes) SendMessageW(sizeBox,CB_ADDSTRING,0,reinterpret_cast<LPARAM>(size));
-    SendMessageW(sizeBox,CB_SETCURSEL,settings.size,0); EnableWindow(sizeBox,!settings.mode);
+    // The size selector also applies in fullscreen: it picks the Xenos
+    // internal resolution scale regardless of display mode.
+    SendMessageW(sizeBox,CB_SETCURSEL,settings.size,0);
     Control(window,L"STATIC",ui->sizeNote,0,24,230,600,24);
     Control(window,L"STATIC",ui->effectLabel,0,24,263,600,24);
     effectBox = Control(window,L"COMBOBOX",L"",WS_TABSTOP|CBS_DROPDOWNLIST,24,290,600,140);
@@ -277,8 +284,6 @@ LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wparam, LPARAM lpa
   }
   case WM_COMMAND:
     if (LOWORD(wparam)==101) Browse(window);
-    if (LOWORD(wparam)==102 && HIWORD(wparam)==CBN_SELCHANGE)
-      EnableWindow(sizeBox,SendMessageW(modeBox,CB_GETCURSEL,0,0)==0);
     if (LOWORD(wparam)==IDOK) {
       settings.folder=Text(folderEdit);
       settings.mode=static_cast<int>(SendMessageW(modeBox,CB_GETCURSEL,0,0));
