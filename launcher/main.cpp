@@ -53,13 +53,16 @@ struct Strings {
   const wchar_t* errLaunchFailedHint;
   const wchar_t* errReadWrite;
   const wchar_t* errInit;
+  const wchar_t* errNoIso;
+  const wchar_t* errNoSpace;
+  const wchar_t* extracting;
 };
 const Strings kSpanish{
   L"Bakugan: Defenders of the Core — Configuración",
   L"Selecciona tu copia del juego y cómo quieres abrirlo.",
-  L"Carpeta del juego original",
+  L"Juego original (carpeta extraída o ISO)",
   L"Examinar…",
-  L"Selecciona la carpeta de tu copia extraída de Xbox 360",
+  L"Selecciona default.xex o la imagen ISO de tu copia de Xbox 360",
   L"Pantalla",
   L"Ventana",
   L"Pantalla completa (escritorio)",
@@ -71,7 +74,7 @@ const Strings kSpanish{
   L"Mostrar esta configuración al iniciar",
   L"Puedes volver usando el acceso directo «Configurar».",
   L"Jugar",
-  L"Selecciona la carpeta extraída del juego que contiene default.xex.",
+  L"Selecciona la carpeta extraída del juego, el archivo default.xex o una imagen ISO.",
   L"Esta versión de default.xex no es compatible o el archivo está modificado. Consulta README.md para identificar la copia admitida.",
   L"Falta un archivo del juego o su tamaño no coincide: ",
   L". Revisa la extracción de tu copia.",
@@ -80,13 +83,16 @@ const Strings kSpanish{
   L". Consulta los requisitos y las políticas de seguridad del equipo.",
   L"No se pudieron leer los archivos o guardar los ajustes. Comprueba los permisos y la carpeta seleccionada.",
   L"No se pudo inicializar el configurador o leer los archivos.",
+  L"El archivo seleccionado no parece una imagen válida de Xbox 360 (XDVDFS).",
+  L"No hay espacio libre suficiente en el disco para extraer la imagen ISO.",
+  L"Extrayendo…",
 };
 const Strings kEnglish{
   L"Bakugan: Defenders of the Core — Settings",
   L"Select your copy of the game and how you want to open it.",
-  L"Original game folder",
+  L"Original game (extracted folder or ISO)",
   L"Browse…",
-  L"Select the folder of your extracted Xbox 360 copy",
+  L"Select default.xex or the ISO image of your Xbox 360 copy",
   L"Display",
   L"Windowed",
   L"Fullscreen (desktop resolution)",
@@ -98,7 +104,7 @@ const Strings kEnglish{
   L"Show these settings at startup",
   L"You can come back using the \x201C" L"Configure\x201D shortcut.",
   L"Play",
-  L"Select the extracted game folder that contains default.xex.",
+  L"Select the extracted game folder, its default.xex file, or an ISO image.",
   L"This version of default.xex is not supported or the file has been modified. See README.md to identify the supported copy.",
   L"A game file is missing or its size does not match: ",
   L". Check your extraction.",
@@ -107,6 +113,9 @@ const Strings kEnglish{
   L". Check the requirements and this computer's security policies.",
   L"Could not read the files or save the settings. Check permissions and the selected folder.",
   L"Could not initialize the launcher or read its files.",
+  L"The selected file does not look like a valid Xbox 360 disc image (XDVDFS).",
+  L"Not enough free disk space to extract the ISO image.",
+  L"Extracting…",
 };
 const Strings* ui = &kEnglish;
 void SelectLanguage(const std::wstring& forced) {
@@ -183,6 +192,241 @@ std::wstring Validate(const fs::path& folder) {
   }
   return L"";
 }
+
+// --- Xbox 360 disc image (XDVDFS) support --------------------------------
+//
+// The runtime requires a real folder with default.xex, so an .iso selection
+// is validated in place (streaming the XEX hash from the image) and then
+// extracted once to a local cache. The image is a raw game partition dump:
+// a 20-byte "MICROSOFT*XBOX*MEDIA" tag at byte 0x10000 of the partition,
+// with the root directory table sector (u32 LE) at 0x14. Sectors are 2048
+// bytes and the partition starts at a known offset per disc layout.
+struct UserError { std::wstring message; };
+bool IsIsoPath(const fs::path& path) {
+  std::error_code ec;
+  return fs::is_regular_file(path, ec) && _wcsicmp(path.extension().c_str(), L".iso") == 0;
+}
+struct IsoFileEntry { std::wstring path; uint64_t sector; uint64_t size; };
+struct IsoImage {
+  std::ifstream file;
+  uint64_t base = 0;              // game partition byte offset inside the image
+  uint32_t rootSector = 0, rootSize = 0;
+};
+bool OpenIsoImage(const fs::path& path, IsoImage& image) {
+  image.file.open(path, std::ios::binary);
+  if (!image.file) throw std::runtime_error("cannot open ISO");
+  static const char kMagic[21] = "MICROSOFT*XBOX*MEDIA";
+  static const size_t kMagicLength = 20;
+  // Trimmed/plain xiso, XGD2, XGD3 and original-Xbox redump partition offsets.
+  static const uint64_t kPartitionOffsets[] = {0, 0x0FD90000ull, 0x02080000ull, 0x18300000ull};
+  char sector[2048]{};
+  for (uint64_t candidate : kPartitionOffsets) {
+    image.file.clear();
+    image.file.seekg(candidate + 0x10000, std::ios::beg);
+    if (!image.file.read(sector, sizeof(sector))) continue;
+    if (memcmp(sector, kMagic, kMagicLength) || memcmp(sector + 0x7EC, kMagic, kMagicLength)) continue;
+    auto rd32 = [&sector](size_t offset) {
+      return static_cast<uint32_t>(static_cast<unsigned char>(sector[offset])) |
+             static_cast<uint32_t>(static_cast<unsigned char>(sector[offset + 1])) << 8 |
+             static_cast<uint32_t>(static_cast<unsigned char>(sector[offset + 2])) << 16 |
+             static_cast<uint32_t>(static_cast<unsigned char>(sector[offset + 3])) << 24;
+    };
+    uint32_t rootSector = rd32(0x14), rootSize = rd32(0x18);
+    if (!rootSector || !rootSize || rootSize % 2048) continue;
+    image.base = candidate; image.rootSector = rootSector; image.rootSize = rootSize;
+    return true;
+  }
+  return false;
+}
+std::vector<IsoFileEntry> ListIsoFiles(IsoImage& image) {
+  std::vector<IsoFileEntry> files;
+  auto walk = [&](auto&& self, uint32_t tableSector, uint32_t tableSize,
+                  const std::wstring& prefix, int depth) -> void {
+    if (depth > 32) throw std::runtime_error("ISO directory too deep");
+    std::vector<char> table(tableSize);
+    image.file.clear();
+    image.file.seekg(image.base + static_cast<uint64_t>(tableSector) * 2048, std::ios::beg);
+    if (!image.file.read(table.data(), static_cast<std::streamsize>(table.size())))
+      throw std::runtime_error("cannot read ISO directory");
+    auto rd16 = [&table](size_t offset) {
+      return static_cast<uint16_t>(static_cast<unsigned char>(table[offset]) |
+                                   static_cast<unsigned char>(table[offset + 1]) << 8);
+    };
+    auto rd32 = [&table](size_t offset) {
+      return static_cast<uint32_t>(static_cast<unsigned char>(table[offset])) |
+             static_cast<uint32_t>(static_cast<unsigned char>(table[offset + 1])) << 8 |
+             static_cast<uint32_t>(static_cast<unsigned char>(table[offset + 2])) << 16 |
+             static_cast<uint32_t>(static_cast<unsigned char>(table[offset + 3])) << 24;
+    };
+    auto valid = [&](size_t offset) -> bool {
+      if (offset + 14 > table.size()) return false;
+      unsigned char attributes = static_cast<unsigned char>(table[offset + 12]);
+      unsigned char nameLength = static_cast<unsigned char>(table[offset + 13]);
+      // Padding slots are filled with 0xFF.
+      if (attributes == 0xFF && nameLength == 0xFF) return false;
+      if (nameLength == 0 || offset + 14 + nameLength > table.size()) return false;
+      for (int i = 0; i < nameLength; ++i) {
+        unsigned char ch = static_cast<unsigned char>(table[offset + 14 + i]);
+        if (ch < 0x20 || ch > 0x7E) return false;  // names are printable ASCII
+      }
+      return true;
+    };
+    // The tree root is the first record in the table (same convention as
+    // extract-xiso); left/right links are dwords from the table start,
+    // where 0 or 0xFFFF means no child.
+    if (table.size() < 14 || !valid(0)) return;  // empty or malformed table
+    auto visit = [&](auto&& visit, size_t offset, const std::wstring& path) -> void {
+      if (!valid(offset)) return;
+      uint16_t left = rd16(offset), right = rd16(offset + 2);
+      uint32_t sector = rd32(offset + 4), size = rd32(offset + 8);
+      unsigned char attributes = static_cast<unsigned char>(table[offset + 12]);
+      unsigned char nameLength = static_cast<unsigned char>(table[offset + 13]);
+      std::wstring name(nameLength, 0);
+      for (int i = 0; i < nameLength; ++i) name[i] = static_cast<wchar_t>(static_cast<unsigned char>(table[offset + 14 + i]));
+      std::wstring full = path.empty() ? name : path + L"\\" + name;
+      if (attributes & 0x10) {
+        if (sector != 0xFFFFFFFFu && size != 0 && size <= 0x1000000u)
+          self(self, sector, size, full, 0);
+      } else {
+        files.push_back({full, sector, size});
+      }
+      if (left != 0 && left != 0xFFFF) visit(visit, static_cast<size_t>(left) * 4, path);
+      if (right != 0 && right != 0xFFFF) visit(visit, static_cast<size_t>(right) * 4, path);
+    };
+    visit(visit, 0, prefix);
+  };
+  walk(walk, image.rootSector, image.rootSize, L"", 0);
+  return files;
+}
+const IsoFileEntry* FindIsoFile(const std::vector<IsoFileEntry>& files, const wchar_t* name) {
+  for (const auto& entry : files) if (_wcsicmp(entry.path.c_str(), name) == 0) return &entry;
+  return nullptr;
+}
+std::wstring Sha256FromIso(IsoImage& image, uint64_t sector, uint64_t size) {
+  struct Hash {
+    BCRYPT_ALG_HANDLE algorithm{}; BCRYPT_HASH_HANDLE handle{};
+    ~Hash() { if(handle) BCryptDestroyHash(handle); if(algorithm) BCryptCloseAlgorithmProvider(algorithm,0); }
+  } hash;
+  auto check = [](NTSTATUS status) { if (status < 0) throw std::runtime_error("SHA-256 failed"); };
+  check(BCryptOpenAlgorithmProvider(&hash.algorithm, BCRYPT_SHA256_ALGORITHM, nullptr, 0));
+  check(BCryptCreateHash(hash.algorithm, &hash.handle, nullptr, 0, nullptr, 0, 0));
+  auto& input = image.file;
+  input.clear();
+  input.seekg(image.base + sector * 2048, std::ios::beg);
+  if (!input) throw std::runtime_error("cannot seek ISO");
+  std::array<char, 65536> buffer{};
+  while (size) {
+    auto chunk = static_cast<size_t>(std::min<uint64_t>(buffer.size(), size));
+    if (!input.read(buffer.data(), static_cast<std::streamsize>(chunk))) throw std::runtime_error("cannot read ISO");
+    check(BCryptHashData(hash.handle, reinterpret_cast<PUCHAR>(buffer.data()), static_cast<ULONG>(chunk), 0));
+    size -= chunk;
+  }
+  std::array<unsigned char, 32> digest{};
+  check(BCryptFinishHash(hash.handle, digest.data(), static_cast<ULONG>(digest.size()), 0));
+  std::wstring result;
+  for (auto byte : digest) { result += L"0123456789abcdef"[byte >> 4]; result += L"0123456789abcdef"[byte & 15]; }
+  return result;
+}
+std::wstring ValidateIsoImage(const fs::path& iso) {
+  IsoImage image;
+  if (!OpenIsoImage(iso, image)) return ui->errNoIso;
+  auto files = ListIsoFiles(image);
+  const IsoFileEntry* xex = FindIsoFile(files, L"default.xex");
+  if (!xex || xex->size != kXexSize) return ui->errBadXex;
+  if (Sha256FromIso(image, xex->sector, xex->size) != kXexHash) return ui->errBadXex;
+  for (const auto& required : kRequiredFiles) {
+    const IsoFileEntry* file = FindIsoFile(files, required.name);
+    if (!file || file->size != required.size)
+      return ui->errBadFile + std::wstring(required.name) + ui->errBadFileHint;
+  }
+  return L"";
+}
+void Pump(HWND window) {
+  if (!window) return;
+  MSG message{};
+  while (PeekMessageW(&message, nullptr, 0, 0, PM_REMOVE)) {
+    if (!IsDialogMessageW(window, &message)) { TranslateMessage(&message); DispatchMessageW(&message); }
+  }
+}
+// Extracts the whole image tree to the cache and returns the folder. The
+// cache is keyed by ISO name and size and holds a marker with the source
+// path, size and timestamp, so an unchanged ISO extracts only once.
+fs::path EnsureIsoCache(const fs::path& iso, HWND window) {
+  std::error_code ec;
+  // Cache next to the launcher keeps the extracted game on the same volume
+  // as the installation and avoids the ReXGlue runtime bug with non-ASCII
+  // characters in %LOCALAPPDATA% paths (e.g. usernames with accents).
+  fs::path cacheRoot = exeDir / L"game_cache";
+  fs::create_directories(cacheRoot, ec);
+  if (ec) {
+    PWSTR local = nullptr;
+    if (FAILED(SHGetKnownFolderPath(FOLDERID_LocalAppData, 0, nullptr, &local))) throw std::runtime_error("user directory");
+    cacheRoot = fs::path(local) / L"BakuganDOTCRecomp" / L"game_cache";
+    CoTaskMemFree(local);
+    ec.clear();
+    fs::create_directories(cacheRoot, ec);
+  }
+  if (ec) throw std::runtime_error("cache directory");
+  uint64_t isoSize = fs::file_size(iso, ec);
+  if (ec) throw std::runtime_error("cannot stat ISO");
+  auto stamp = fs::last_write_time(iso, ec).time_since_epoch().count();
+  if (ec) throw std::runtime_error("cannot stat ISO");
+  fs::path dest = cacheRoot / (iso.stem().wstring() + L"-" + std::to_wstring(isoSize));
+  fs::path marker = dest / L"cache-source.txt";
+  std::wstring expected = iso.wstring() + L"\n" + std::to_wstring(isoSize) + L"\n" + std::to_wstring(stamp) + L"\n";
+  std::ifstream in(marker, std::ios::binary);
+  if (in && fs::is_regular_file(dest / L"default.xex", ec)) {
+    std::ostringstream storedStream;
+    storedStream << in.rdbuf();
+    const std::string stored = storedStream.str();
+    if (!stored.empty() && stored.size() % sizeof(wchar_t) == 0) {
+      std::wstring content(reinterpret_cast<const wchar_t*>(stored.data()), stored.size() / sizeof(wchar_t));
+      if (content == expected) return dest;
+    }
+  }
+  IsoImage image;
+  if (!OpenIsoImage(iso, image)) throw UserError{ui->errNoIso};
+  auto files = ListIsoFiles(image);
+  uint64_t total = 0;
+  for (const auto& entry : files) total += entry.size;
+  ULARGE_INTEGER freeSpace{};
+  if (GetDiskFreeSpaceExW(cacheRoot.root_name().c_str(), &freeSpace, nullptr, nullptr) &&
+      freeSpace.QuadPart < static_cast<long long>(total) + 512ull * 1024 * 1024)
+    throw UserError{ui->errNoSpace};
+  fs::create_directories(dest, ec);
+  if (ec) throw std::runtime_error("cache directory");
+  std::ofstream markerFile;
+  auto writeMarker = [&]() {
+    markerFile.open(marker, std::ios::binary | std::ios::trunc);
+    markerFile.write(reinterpret_cast<const char*>(expected.data()), static_cast<std::streamsize>(expected.size() * sizeof(wchar_t)));
+    markerFile.close();
+    if (!markerFile) throw std::runtime_error("cache marker write failed");
+  };
+  uint64_t pumped = 0;
+  for (const auto& entry : files) {
+    fs::path target = dest / entry.path;
+    fs::create_directories(target.parent_path(), ec);
+    if (ec) throw std::runtime_error("extract directory");
+    image.file.clear();
+    image.file.seekg(image.base + entry.sector * 2048, std::ios::beg);
+    std::ofstream out(target, std::ios::binary | std::ios::trunc);
+    if (!out) throw std::runtime_error("extract write");
+    // Heap-allocated: a 4 MB stack array gets inlined into the caller frame
+    // and can overflow the default stack reserve.
+    std::vector<char> buffer(4 * 1024 * 1024);
+    uint64_t remaining = entry.size;
+    while (remaining) {
+      auto chunk = static_cast<size_t>(std::min<uint64_t>(buffer.size(), remaining));
+      if (!image.file.read(buffer.data(), static_cast<std::streamsize>(chunk))) throw std::runtime_error("extract read");
+      if (!out.write(buffer.data(), static_cast<std::streamsize>(chunk))) throw std::runtime_error("extract write");
+      remaining -= chunk; pumped += chunk;
+      if (pumped >= 64ull * 1024 * 1024) { Pump(window); pumped = 0; }
+    }
+  }
+  writeMarker();
+  return dest;
+}
+
 // Windows command-line quoting: preserves backslashes preceding quotes/end.
 std::wstring Quote(const std::wstring& value) {
   std::wstring result = L"\""; unsigned slashes = 0;
@@ -195,14 +439,32 @@ std::wstring Quote(const std::wstring& value) {
 }
 bool Launch(HWND window) {
   try {
-    auto problem = Validate(settings.folder);
-    if (!problem.empty()) { Error(window, problem); return false; }
+    fs::path gameRoot = settings.folder;
+    if (IsIsoPath(gameRoot)) {
+      auto problem = ValidateIsoImage(gameRoot);
+      if (!problem.empty()) { Error(window, problem); return false; }
+      if (window) {
+        SetWindowTextW(GetDlgItem(window, IDOK), ui->extracting);
+        SetCursor(LoadCursorW(nullptr, IDC_WAIT));
+      }
+      try { gameRoot = EnsureIsoCache(gameRoot, window); }
+      catch (...) {
+        if (window) { SetWindowTextW(GetDlgItem(window, IDOK), ui->play); SetCursor(LoadCursorW(nullptr, IDC_ARROW)); }
+        throw;
+      }
+      if (window) { SetWindowTextW(GetDlgItem(window, IDOK), ui->play); SetCursor(LoadCursorW(nullptr, IDC_ARROW)); }
+      problem = Validate(gameRoot);
+      if (!problem.empty()) { Error(window, problem); return false; }
+    } else {
+      auto problem = Validate(settings.folder);
+      if (!problem.empty()) { Error(window, problem); return false; }
+    }
     for (const auto* file : {L"bakugandotc.exe", L"rexruntime.dll", L"rexgpu-xenos.dll"}) {
       if (!fs::is_regular_file(exeDir / file)) { Error(window, ui->errIncompletePackage + std::wstring(file)); return false; }
     }
     SaveSettings();
     auto game = exeDir / L"bakugandotc.exe";
-    std::wstring command = Quote(game.wstring()) + L" --game_data_root=" + Quote(settings.folder) +
+    std::wstring command = Quote(game.wstring()) + L" --game_data_root=" + Quote(gameRoot.wstring()) +
         L" --gpu_plugin=xenos --fullscreen=" + (settings.mode ? L"true" : L"false") +
         L" --window_width=" + std::to_wstring(widths[settings.size]) +
         L" --window_height=" + std::to_wstring(heights[settings.size]) +
@@ -226,14 +488,26 @@ void Browse(HWND window) {
   IFileDialog* picker = nullptr;
   if (FAILED(CoCreateInstance(CLSID_FileOpenDialog, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&picker)))) return;
   DWORD options{}; picker->GetOptions(&options);
-  picker->SetOptions(options | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST);
+  // File mode: picking default.xex selects its parent folder, and an .iso
+  // selects the disc image directly. A folder path can still be typed or
+  // pasted into the text box.
+  picker->SetOptions(options | FOS_FORCEFILESYSTEM | FOS_FILEMUSTEXIST);
+  static const COMDLG_FILTERSPEC kFilters[] = {
+      {L"default.xex / ISO", L"*.iso;default.xex"},
+      {L"Imagen ISO", L"*.iso"},
+      {L"default.xex", L"default.xex"},
+  };
+  picker->SetFileTypes(ARRAYSIZE(kFilters), kFilters);
   picker->SetTitle(ui->browseTitle);
   if (SUCCEEDED(picker->Show(window))) {
     IShellItem* item = nullptr;
     if (SUCCEEDED(picker->GetResult(&item))) {
       PWSTR path = nullptr;
       if (SUCCEEDED(item->GetDisplayName(SIGDN_FILESYSPATH, &path))) {
-        SetWindowTextW(folderEdit, path); CoTaskMemFree(path);
+        fs::path selected(path);
+        SetWindowTextW(folderEdit, _wcsicmp(selected.filename().c_str(), L"default.xex") == 0
+                                       ? selected.parent_path().c_str() : path);
+        CoTaskMemFree(path);
       }
       item->Release();
     }
@@ -311,9 +585,44 @@ int WINAPI wWinMain(HINSTANCE instance,HINSTANCE,PWSTR,int show) {
   SelectLanguage(language);
   for(int i=1;arguments && i<argumentCount;++i) {
     if(std::wstring(arguments[i])==L"--configure") configure=true;
+    if(std::wstring(arguments[i])==L"--extract") {
+      // Test/maintenance helper: extract a disc image to a folder headlessly.
+      int status=0;
+      try {
+        if(i+2>=argumentCount) throw std::runtime_error("missing arguments");
+        fs::path iso=arguments[i+1], destination=arguments[i+2];
+        IsoImage image;
+        if(!OpenIsoImage(iso,image)) throw std::runtime_error("not an XDVDFS image");
+        auto files=ListIsoFiles(image);
+        std::error_code ec;
+        for(const auto& entry:files) {
+          fs::path target=destination/entry.path;
+          fs::create_directories(target.parent_path(),ec);
+          image.file.clear();
+          image.file.seekg(image.base+entry.sector*2048,std::ios::beg);
+          std::ofstream out(target,std::ios::binary|std::ios::trunc);
+          if(!out) throw std::runtime_error("extract write");
+          std::vector<char> buffer(4 * 1024 * 1024);
+          uint64_t remaining=entry.size;
+          while(remaining) {
+            auto chunk=static_cast<size_t>(std::min<uint64_t>(buffer.size(),remaining));
+            if(!image.file.read(buffer.data(),static_cast<std::streamsize>(chunk))) throw std::runtime_error("extract read");
+            if(!out.write(buffer.data(),static_cast<std::streamsize>(chunk))) throw std::runtime_error("extract write");
+            remaining-=chunk;
+          }
+        }
+      } catch(const UserError&) { status=2; }
+      catch(const std::exception&) { status=3; }
+      LocalFree(arguments); return status;
+    }
     if(std::wstring(arguments[i])==L"--validate") {
       int status=2;
-      try { if(i+1<argumentCount) status=Validate(arguments[i+1]).empty() ? 0 : 2; }
+      try {
+        if(i+1<argumentCount) {
+          fs::path target=arguments[i+1];
+          status=(IsIsoPath(target)?ValidateIsoImage(target):Validate(target)).empty()?0:2;
+        }
+      }
       catch(const std::exception&) { status=3; }
       LocalFree(arguments); return status;
     }

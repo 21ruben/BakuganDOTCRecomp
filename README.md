@@ -59,9 +59,16 @@ bundled with Visual Studio and finds your installation automatically.
 
 ## 2. Prepare your copy of the game
 
-You need the **extracted** disc folder (not the ISO). If you only have the ISO
-or GOD format, extract it following the
+You need the **extracted** disc folder or, since this version, you can also
+select the Xbox 360 **ISO image** directly (XDVDFS): the launcher validates
+it in place and extracts it once to a local cache (`game_cache`, next to the
+launcher) before starting the game. If you only have the GOD format, extract
+it following the
 [Xenia guide](https://github.com/xenia-project/xenia/wiki/Quickstart#how-to-rip-games).
+
+> Note: the port's install folder and the cache must not contain non-ASCII
+> characters (accents, etc.) in the path, due to a ReXGlue runtime
+> limitation.
 
 The folder must contain exactly these files:
 
